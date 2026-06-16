@@ -1439,7 +1439,12 @@ def connect(
         path = db_path
     else:
         path = kanban_db_path(board=board)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # Only create the immediate parent of the DB file.  The board directory
+    # itself must already exist — ``remove_board`` archives it by moving it
+    # to ``_archived/``.  Using ``parents=True`` would recreate an archived
+    # board directory (see #23139).  sqlite3.connect() will still create the
+    # DB file if the parent dir exists but the file doesn't.
+    path.parent.mkdir(exist_ok=True)
     with _cross_process_init_lock(path):
         # Cheap byte-level check first — catches the #29507 TLS-overwrite shape
         # and other invalid-header cases without opening a sqlite connection.
@@ -3559,6 +3564,68 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+# ---------------------------------------------------------------------------
+# Auto-unblock parents on review approval
+# ---------------------------------------------------------------------------
+
+
+def _unblock_parent_on_approval(
+    conn: sqlite3.Connection,
+    task_id: str,
+    summary: Optional[str],
+    result: Optional[str],
+) -> None:
+    """Auto-unblock parent tasks blocked with ``review-required`` when
+    a child review task completes with an approval.
+
+    This closes the loop where Neo blocks himself for review and
+    Virgil's review task completion should unblock the parent issue task.
+
+    Trigger conditions:
+    - The completing task is a review task (summary/result mentions "approved"
+      or "review").
+    - The task has a parent that was blocked with "review-required".
+    - The parent is still in "blocked" status.
+
+    Only performs the unblock if all conditions are met.
+    """
+    # Only trigger on approval-style completions
+    text = f"{summary or ''} {result or ''}".lower()
+    if "approved" not in text and "review" not in text:
+        return
+
+    # Find parents of this task
+    parents = conn.execute(
+        "SELECT parent_id FROM task_links WHERE child_id = ?",
+        (task_id,),
+    ).fetchall()
+
+    for (parent_id,) in parents:
+        parent = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?",
+            (parent_id,),
+        ).fetchone()
+
+        if parent and parent["status"] == "blocked":
+            # Check if the parent was blocked with "review-required"
+            blocked_events = conn.execute(
+                "SELECT payload FROM task_events "
+                "WHERE task_id = ? AND kind = 'blocked' "
+                "ORDER BY created_at DESC LIMIT 1",
+                (parent_id,),
+            ).fetchone()
+
+            if blocked_events:
+                payload = blocked_events["payload"] or {}
+                reason = payload.get("reason", "")
+                if "review-required" in reason:
+                    # Auto-unblock the parent
+                    try:
+                        unblock_task(conn, parent_id)
+                    except Exception:
+                        pass  # Best-effort — don't block the child's completion
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3734,6 +3801,11 @@ def complete_task(
     # just tracks "is there a current pathology the breaker should
     # care about", and a success resets that question.
     _clear_failure_counter(conn, task_id)
+    # Auto-unblock parent tasks that were blocked with "review-required"
+    # when this task completes with an approval. This closes the loop
+    # where Neo blocks himself for review and Virgil's review task
+    # completion should unblock the parent issue task.
+    _unblock_parent_on_approval(conn, task_id, summary, result)
     # Recompute ready status for dependents (separate txn so children see done).
     recompute_ready(conn)
     # Clean up the scratch workspace and any stale tmux session for the worker.

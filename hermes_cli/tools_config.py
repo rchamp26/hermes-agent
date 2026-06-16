@@ -80,6 +80,7 @@ CONFIGURABLE_TOOLSETS = [
     ("discord_admin",   "🛡️  Discord Server Admin",    "list channels/roles, pin, assign roles"),
     ("yuanbao",          "🤖 Yuanbao",                  "group info, member queries, DM"),
     ("computer_use",     "🖱️  Computer Use (macOS)",     "background desktop control via cua-driver"),
+    ("kanban",          "📋 Kanban Board",             "kanban_create, kanban_list, kanban_complete, kanban_block, kanban_heartbeat, kanban_comment, kanban_show, kanban_link, kanban_unblock"),
 ]
 
 
